@@ -3100,6 +3100,43 @@ fn thin_shells_after_a_chamfer_into_a_leaning_rounded_end_build() {
     });
 }
 
+/// #37198: a block whose side leans out, turns upright on a round of radius 3.94 about
+/// (y, z) = (16.41, 33) and stands at y = 20.35, its end face x = 15 cut back above z = 32.32 by a
+/// step that crosses the round. The end edges of the leaning side and of the round are picked and
+/// rounded at 3.1. The leaning side's round runs on straight past its end, takes all of the
+/// round's edge, and the result is no solid, so the fillet fails. A ball of 3.1 has room along the
+/// 3.94 round, so no larger round removes that edge: the refusal names it, at the middle of its
+/// arc. The arc runs from asin(0.68 / 3.94) below the centre, at the step, to where the side
+/// starts to lean, 0.766318 rad below it: at their mean, 0.469888 rad, y = 16.41 + 3.94 cos =
+/// 19.923 and z = 33 - 3.94 sin = 31.216.
+#[test]
+fn a_fillet_that_fails_after_losing_a_narrow_rounds_edge_names_that_edge() {
+    let mut s = Session::default();
+    let plane = |origin: [i32; 3], x_dir: [i32; 3]| json!({"origin": origin, "x_dir": x_dir, "y_dir": [0, 0, 1]});
+    let z0 = 9.382_887_255_673_996;
+    let lean_end = [19.248_646_660_099_695, 30.267_659_402_800_437];
+    run(&mut s, "sketch.create", json!({"plane": plane([-60, 0, 0], [0, 1, 0]), "name": "A"}));
+    run(&mut s, "sketch.line", json!({"points": [[-4.0, z0], [-0.854, z0], lean_end]}));
+    run(
+        &mut s,
+        "sketch.arc.three_point",
+        json!({"start": lean_end, "through": [20.064_303_479_515_132, 31.527_021_358_062_647], "end": [20.35, 33.0]}),
+    );
+    run(&mut s, "sketch.line", json!({"points": [[20.35, 33.0], [20.35, 56.0], [-4.0, 56.0], [-4.0, z0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": 120, "operation": "new", "body_name": "A"}));
+    run(&mut s, "sketch.create", json!({"plane": plane([0, 60, 0], [1, 0, 0]), "name": "L"}));
+    run(&mut s, "sketch.line", json!({"points": [[-15.0, z0], [15.0, z0], [15.0, 32.32], [10.0, 37.32], [10.0, 56.0], [-15.0, 56.0], [-15.0, z0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "L", "distance": 120, "operation": "new", "body_name": "L"}));
+    run(&mut s, "solid.combine", json!({"target": "A", "tools": ["L"], "operation": "intersect"}));
+    let before = volume(&mut s);
+    let picks = json!([[15, 19.9614, 31.2938], [15, 9.1973, 19.8253]]);
+    let error = s.execute("solid.fillet", &json!({"body": "A", "edges": picks, "radius": 3.1, "tangent_chain": false})).unwrap_err().to_string();
+    assert!(error.contains("larger than the faces beside its edges allow, at the edge at (15.000, 19.923, 31.216)"), "{error}");
+    assert!((volume(&mut s) - before).abs() < 1e-9 * before, "the part is left as it was");
+}
+
 /// The bar with its end at -5 degrees and a 0.2 mm shell, saved by SolidCraft 0.69.0: it opens as
 /// saved, and its chamfer can still be edited: the shell builds on the new one, of the right size.
 #[test]

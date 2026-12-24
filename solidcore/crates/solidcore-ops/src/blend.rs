@@ -96,6 +96,7 @@ use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
+use solidcore::query::circle_edge::edge_circle;
 use solidcore::query::edge::edge_faces;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::surface::procedural_blend::convert::{definition_surface_afresh, face_definition};
@@ -3000,6 +3001,14 @@ fn overflow_first(
                 k.blend_face_log = first_log;
                 crate::session::note_back(note);
             }
+            if matches!(section(sizes), Section::Round(_)) {
+                // words only: a failure to tell changes nothing, a cancel aside
+                match lost_round(k, b, edges, sizes, &goes_first, i) {
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(Some(at)) => LOST_ROUND.set(Some(at)),
+                    Ok(None) | Err(_) => {}
+                }
+            }
             if let Some(flag) = dropped.get_mut(i) {
                 *flag = true;
             }
@@ -3086,6 +3095,75 @@ fn chain_as_one(
         Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => Ok(Err(e)),
         Ok(Ok(made)) => Ok(Ok(Some(made))),
         Ok(Err(_)) | Err(_) => Ok(Ok(None)),
+    }
+}
+
+/// A point on `edges[i]` where the rounds going first left nothing of it and no larger round can
+/// have removed it: it runs on tangentially into one of them (`goes_first`) whose radius is no
+/// smaller, and it is not an arc no wider than its own round, along which no ball of that size
+/// need roll. A fillet that then fails is refused naming this edge ([`naming_lost_round`]).
+/// `None` elsewhere.
+///
+/// # Errors
+/// The kernel's, reading the edges; a cancel.
+fn lost_round(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    sizes: &[f64],
+    goes_first: &[bool],
+    i: usize,
+) -> solidcore::Result<Option<[f64; 3]>> {
+    let (Some(&e), Some(&size)) = (edges.get(i), sizes.get(i)) else {
+        return Ok(None);
+    };
+    // asked under a rollback: the queries may build trim curves the edges lack
+    let next = b.with_rollback(
+        |t| chain_continuation(k, t, &[e], BAND_CHAIN_TANGENCY),
+        |_| false,
+    )?;
+    let Some((_, _, next)) = next else {
+        return Ok(None);
+    };
+    let outgrown = edges
+        .iter()
+        .zip(sizes)
+        .zip(goes_first)
+        .any(|((&f, &r), &first)| first && f == next && size <= r);
+    if !outgrown || edge_circle(k, b, e)?.is_some_and(|c| c.radius <= size) {
+        return Ok(None);
+    }
+    edge_point(k, b, e)
+}
+
+thread_local! {
+    /// The edge [`lost_round`] found during this thread's blend.
+    static LOST_ROUND: std::cell::Cell<Option<[f64; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+/// `made`, where it failed with no edge to show for it and `lost` is an edge the rounds going
+/// first left nothing of ([`lost_round`]), as the refusal that names that edge. Only the words of
+/// a failure change: what builds, and a refusal that says more, is given back.
+fn naming_lost_round(made: Result<Blended>, lost: Option<[f64; 3]>) -> Result<Blended> {
+    match (made, lost) {
+        (
+            Err(
+                Error::NotSolid
+                | Error::NotSolidBecause(_)
+                | Error::NoRoom
+                | Error::BlendFailed { .. },
+            ),
+            Some(at),
+        ) => Err(Error::TooLarge {
+            size: 0.0,
+            kind: FitKind::Radius,
+            at: Some(at),
+            face: None,
+            why: None,
+            builds: false,
+            below: None,
+        }),
+        (made, _) => made,
     }
 }
 
@@ -3791,9 +3869,11 @@ fn blend_impl(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
+    LOST_ROUND.set(None);
     let made = blend_impl_tried(
         body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
     );
+    let made = naming_lost_round(made, LOST_ROUND.take());
     op.end(&made);
     made
 }
